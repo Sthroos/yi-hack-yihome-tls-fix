@@ -269,6 +269,19 @@ generated on each camera) and uses `-F` for the web UI's firmware upgrade
 (roleoroleo/yi-hack-MStar#599, roleoroleo/yi-hack-MStar#607). Until that is
 released, `install.sh` from this repository is the way to install it.
 
+To try that integration on a camera with yi-hack 0.5.8 before it is released
+(no firmware build needed, fully reversible):
+
+```sh
+tools/try-yihack-integration.sh --reboot <camera-ip>         # apply the PR's changes
+tools/try-yihack-integration.sh --undo --reboot <camera-ip>  # back to the install.sh setup
+```
+
+It applies the PR's script changes to the camera's own files (and stops before
+changing anything if they don't apply), copies the new files and
+`dist/yi-tls-bridge-armhf`, disables the SD-card install, and keeps the
+originals in `backup-yihack-<ip>/`.
+
 ## Tests
 
 [`tests/e2e.py`](tests/e2e.py) builds a fake Yi API with the same
