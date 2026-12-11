@@ -76,6 +76,7 @@ if [[ $UNDO -eq 1 ]]; then
     echo "== restoring original files"
     while IFS='=' read -r src dst; do
         [[ -n "$src" ]] || continue
+        [[ -f "$BACKUP/${src##*/}" ]] || continue
         push "$BACKUP/${src##*/}" "$dst" 755
         echo "   $dst"
     done <<< "$PATCHED"
@@ -112,14 +113,15 @@ INCLUDES=()
 while IFS='=' read -r src dst; do
     [[ -n "$src" ]] || continue
     mkdir -p "$WORK/tree/$(dirname "$src")"
-    "${SSH[@]}" "cat '$dst'" > "$WORK/tree/$src" || die "cannot read $dst"
+    "${SSH[@]}" "cat '$dst'" < /dev/null > "$WORK/tree/$src" || die "cannot read $dst"
+    chmod 755 "$WORK/tree/$src"
     cp "$WORK/tree/$src" "$BACKUP.tmp/${src##*/}"
     INCLUDES+=(--include="$src")
 done <<< "$PATCHED"
 # cloudAPI's CA bundles as they are now (with the SD-card install's CA), for --undo
 mkdir -p "$BACKUP.tmp/ca"
 for f in gd_bundle-g2-g1.crt gd_bundle-g2-g1.crt.orig ca.crt ca.crt.orig; do
-    "${SSH[@]}" "[ -f /home/app/ca/$f ] && cat /home/app/ca/$f" > "$BACKUP.tmp/ca/$f" || rm -f "$BACKUP.tmp/ca/$f"
+    "${SSH[@]}" "[ -f /home/app/ca/$f ] && cat /home/app/ca/$f" < /dev/null > "$BACKUP.tmp/ca/$f" || rm -f "$BACKUP.tmp/ca/$f"
 done
 INCLUDES+=(--include='src/static/static/home/yi-hack/script/yi-tls-bridge.sh'
            --include='src/static/static/home/yi-hack/share/yi-tls-bridge/*')
