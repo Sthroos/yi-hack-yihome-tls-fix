@@ -65,7 +65,9 @@ BLOCK_ARG=""
 (
     fails=0
     while true; do
-        if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 32768 ]; then
+        # BusyBox on the camera has no wc: take the size from ls.
+        set -- $(ls -ln "$LOG" 2>/dev/null)
+        if [ -n "${5:-}" ] && [ "$5" -gt 32768 ]; then
             tail -c 16384 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
         fi
         snapshot_upstream

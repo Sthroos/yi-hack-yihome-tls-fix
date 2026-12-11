@@ -39,7 +39,7 @@ yourself: **[docs/firmware-analysis.md](docs/firmware-analysis.md)**.
 cloudAPI (2019, still verifies certificates)
    │  TLS 1.2, RSA key exchange; certificate from YOUR private CA, which the camera trusts
    ▼
-127.0.0.1:443  yi-tls-bridge  (mbedTLS 3.6, static, 755 KB, runs on the camera)
+127.0.0.1:443  yi-tls-bridge  (mbedTLS 3.6, static, 615 KB, runs on the camera)
    │  TLS 1.2, full chain + hostname verification against a current CA bundle
    ▼
 api.eu.xiaoyi.com
@@ -221,8 +221,8 @@ mv /home/yi-hack/bin/cloudAPI_real.2019 /home/yi-hack/bin/cloudAPI_real   # or w
 ### The camera has no SD card
 
 The bridge lives on the SD card. Without one the cloud stays offline (safely).
-Putting it on `/home` instead works (755 KB binary + ~220 KB CA bundle fit in
-the ~1.4 MB free), but then you need your own boot hook.
+A version built into yi-hack itself (no SD card needed, keys generated on the
+camera) is proposed upstream; see [yi-hack integration](#yi-hack-integration).
 
 ## Building from source
 
@@ -236,11 +236,51 @@ The build is reproducible: with Ubuntu 24.04's `gcc-arm-linux-gnueabihf`
 13.3.0 and Mbed TLS v3.6.2, `build.sh` produces a binary identical to
 `dist/yi-tls-bridge-armhf` (SHA-256 in [`dist/SHA256SUMS`](dist/SHA256SUMS)).
 
-Mbed TLS is built with TLS 1.3 disabled
-([`bridge/config/mbedtls_user_config.h`](bridge/config/mbedtls_user_config.h)).
+Mbed TLS is built with a trimmed config
+([`bridge/config/mbedtls_user_config.h`](bridge/config/mbedtls_user_config.h)):
+TLS 1.2 only; RSA, ECDHE-RSA/ECDSA; AES-CBC/GCM; SHA-1/256/384; no DTLS, PSK,
+DES, Camellia, ARIA, ChaCha20, CCM or MD5. Linked dynamically against the
+camera's glibc (as yi-hack does) the binary is about 150 KB.
 The bridge forks per connection and creates a fresh DRBG in each child. Leaving
 TLS 1.3 out keeps the PSA RNG, whose state would otherwise be duplicated across
 `fork()`, out of the picture.
+
+## Helper modes
+
+The same binary has two extra modes, used by the yi-hack integration:
+
+```sh
+yi-tls-bridge -G <dir> -u api.eu.xiaoyi.com
+#   writes local-ca.crt, server.crt, server.key (0400): the same kind of
+#   certificates as scripts/make-certs.sh, generated on the camera. The CA key
+#   only exists in memory and is wiped after signing one certificate.
+
+yi-tls-bridge -F https://example.com/file -a roots.pem -o <file|->
+#   HTTPS download with chain and host name verification, for scripts that
+#   would otherwise use BusyBox wget (which does not verify certificates).
+#   Follows up to 5 https:// redirects; a partial download leaves no file.
+```
+
+## yi-hack integration
+
+A pull request to [yi-hack-MStar](https://github.com/roleoroleo/yi-hack-MStar)
+builds the bridge into the firmware (option `TLS_BRIDGE`, no SD card, keys
+generated on each camera) and uses `-F` for the web UI's firmware upgrade
+(roleoroleo/yi-hack-MStar#599, roleoroleo/yi-hack-MStar#607). Until that is
+released, `install.sh` from this repository is the way to install it.
+
+To try that integration on a camera with yi-hack 0.5.8 before it is released
+(no firmware build needed, fully reversible):
+
+```sh
+tools/try-yihack-integration.sh --reboot <camera-ip>         # apply the PR's changes
+tools/try-yihack-integration.sh --undo --reboot <camera-ip>  # back to the install.sh setup
+```
+
+It applies the PR's script changes to the camera's own files (and stops before
+changing anything if they don't apply), copies the new files and
+`dist/yi-tls-bridge-armhf`, disables the SD-card install, and keeps the
+originals in `backup-yihack-<ip>/`.
 
 ## Tests
 
@@ -261,6 +301,17 @@ handshake, and the DNS forwarder (A → 127.0.0.1, AAAA empty, other names
 forwarded, loopback nameservers skipped) and the blocklist (exact names,
 `.domain` suffix matching, no false positives on similar names). All 14 pass
 on x86-64 and on the armhf binary under QEMU.
+
+[`tests/modes_test.py`](tests/modes_test.py) covers the helper modes: `-F`
+against local HTTPS servers (redirects, missing or wrong Content-Length,
+truncation, redirect loops and http:// redirects, 404, untrusted CA, host name
+mismatch, invalid URLs) and `-G` (certificates checked with openssl). All 21
+pass on x86-64 and on the armhf binary under QEMU:
+
+```sh
+python3 -I tests/modes_test.py build/yi-tls-bridge-host
+python3 -I tests/modes_test.py dist/yi-tls-bridge-armhf --qemu
+```
 
 ## Security notes
 

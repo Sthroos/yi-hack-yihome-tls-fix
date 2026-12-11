@@ -1,6 +1,10 @@
 /*
  * yi-tls-bridge - local TLS bridge for yi-hack cameras.
  *
+ * Copyright 2026 Sthroos and contributors
+ * SPDX-License-Identifier: Apache-2.0
+ * Origin: https://github.com/Sthroos/yi-hack-yihome-tls-fix
+ *
  * The stock 2019 cloudAPI (CyaSSL 3.3.0) cannot validate the GlobalSign R46
  * chain Yi moved to on 2026-11-23 (no SHA-384, no ECDHE, likely no RSA-4096).
  * Yi's 2026 firmware "fixes" this by not verifying the server at all.
@@ -9,9 +13,14 @@
  *   cloudAPI --(TLS 1.2, RSA kex, cert from a private CA the camera trusts)--> 127.0.0.1:443
  *   bridge   --(TLS 1.2, full chain + hostname verification)--> real Yi API host
  *
- * /etc/hosts points the API host at 127.0.0.1, so the bridge resolves the
- * upstream itself with a minimal DNS A query against the resolver from
- * resolv.conf (it must not use /etc/hosts or it would connect to itself).
+ * With -d the bridge also answers DNS on 127.0.0.1:53 and resolves the API
+ * host to 127.0.0.1. It resolves the real upstream itself with a minimal DNS
+ * A query against the nameservers in -r (skipping 127.0.0.1), so it never
+ * connects to itself.
+ *
+ * Two helper modes share the same mbedTLS build:
+ *   -G  generate the private CA + server certificate on the camera
+ *   -F  verified HTTPS download (used by fw_upgrade.sh instead of BusyBox wget)
  *
  * One forked child per connection. Each child creates its own DRBG after
  * fork() so no random state is shared between connections. TLS 1.3 is
@@ -32,6 +41,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -42,6 +52,9 @@
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
 #include "mbedtls/net_sockets.h"
+#include "mbedtls/oid.h"
+#include "mbedtls/platform_util.h"
+#include "mbedtls/rsa.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
@@ -237,7 +250,7 @@ static int query_a(struct in_addr ns, const char *host, struct in_addr *out)
 }
 
 /* Minimal A-record lookup that deliberately bypasses /etc/hosts. */
-static int resolve_a(const char *resolv_file, const char *host, struct in_addr *out)
+static int resolve_a(const char *resolv_file, const char *host, struct in_addr *out, int allow_loopback)
 {
     struct in_addr ns[MAX_NAMESERVERS];
     int count = read_nameservers(resolv_file, ns, MAX_NAMESERVERS);
@@ -246,7 +259,7 @@ static int resolve_a(const char *resolv_file, const char *host, struct in_addr *
         return -1;
     }
     for (int i = 0; i < count; i++) {
-        if (ns[i].s_addr == htonl(INADDR_LOOPBACK)) {
+        if (!allow_loopback && ns[i].s_addr == htonl(INADDR_LOOPBACK)) {
             continue;   /* our own forwarder would answer 127.0.0.1: loop */
         }
         if (query_a(ns[i], host, out) == 0) {
@@ -592,7 +605,7 @@ static void handle_client(const struct config *cfg, int client_fd)
             }
         }
         struct in_addr addr = { 0 };
-        if (resolve_a(cfg->resolv_file, cfg->upstream_host, &addr) != 0) {
+        if (resolve_a(cfg->resolv_file, cfg->upstream_host, &addr, 0) != 0) {
             log_json("warn", "dns_failed", "%s attempt=%d", cfg->upstream_host, attempt);
             continue;
         }
@@ -703,14 +716,574 @@ static void on_sigchld(int sig)
     errno = saved;
 }
 
+/* ---------------------------------------------------- -G: key generation */
+
+/*
+ * Creates a private CA and a server certificate for the Yi API host, on the
+ * camera itself, so no two cameras share a key. The CA key only lives in
+ * memory and is wiped after signing: the CA can sign exactly one certificate.
+ * Validity uses fixed dates because the camera clock may still be wrong at
+ * first boot (before NTP); CyaSSL only needs "now" to fall inside them.
+ */
+
+#define GEN_RSA_BITS 2048
+#define GEN_NOT_BEFORE "20250101000000"
+#define GEN_NOT_AFTER  "20491231235959"
+#define PEM_BUF 4096
+
+static int write_file_atomic(const char *dir, const char *name, const unsigned char *buf,
+                             size_t len, mode_t mode)
+{
+    char tmp[512], dst[512];
+    if (snprintf(dst, sizeof(dst), "%s/%s", dir, name) >= (int)sizeof(dst) ||
+        snprintf(tmp, sizeof(tmp), "%s/.%s.tmp", dir, name) >= (int)sizeof(tmp)) {
+        return -1;
+    }
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, mode);
+    if (fd < 0) {
+        return -1;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n <= 0) {
+            close(fd);
+            unlink(tmp);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    if (fsync(fd) != 0 || close(fd) != 0 || rename(tmp, dst) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static int gen_rsa(mbedtls_pk_context *pk, mbedtls_ctr_drbg_context *drbg)
+{
+    int ret = mbedtls_pk_setup(pk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA));
+    if (ret != 0) {
+        return ret;
+    }
+    return mbedtls_rsa_gen_key(mbedtls_pk_rsa(*pk), mbedtls_ctr_drbg_random, drbg,
+                               GEN_RSA_BITS, 65537);
+}
+
+static int sign_crt(mbedtls_pk_context *subject_key, mbedtls_pk_context *issuer_key,
+                    const char *subject, const char *issuer, int is_ca, const char *san_host,
+                    mbedtls_ctr_drbg_context *drbg, unsigned char *pem, size_t cap)
+{
+    mbedtls_x509write_cert crt;
+    unsigned char serial[16];
+    int ret;
+
+    mbedtls_x509write_crt_init(&crt);
+    if ((ret = mbedtls_ctr_drbg_random(drbg, serial, sizeof(serial))) != 0) {
+        goto out;
+    }
+    serial[0] &= 0x7f; /* positive INTEGER */
+    serial[0] |= 0x01; /* no leading zero byte */
+    mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
+    mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
+    mbedtls_x509write_crt_set_subject_key(&crt, subject_key);
+    mbedtls_x509write_crt_set_issuer_key(&crt, issuer_key);
+    if ((ret = mbedtls_x509write_crt_set_serial_raw(&crt, serial, sizeof(serial))) != 0 ||
+        (ret = mbedtls_x509write_crt_set_subject_name(&crt, subject)) != 0 ||
+        (ret = mbedtls_x509write_crt_set_issuer_name(&crt, issuer)) != 0 ||
+        (ret = mbedtls_x509write_crt_set_validity(&crt, GEN_NOT_BEFORE, GEN_NOT_AFTER)) != 0 ||
+        (ret = mbedtls_x509write_crt_set_basic_constraints(&crt, is_ca, is_ca ? 0 : -1)) != 0 ||
+        (ret = mbedtls_x509write_crt_set_subject_key_identifier(&crt)) != 0 ||
+        (ret = mbedtls_x509write_crt_set_authority_key_identifier(&crt)) != 0) {
+        goto out;
+    }
+    if (is_ca) {
+        ret = mbedtls_x509write_crt_set_key_usage(&crt, MBEDTLS_X509_KU_KEY_CERT_SIGN |
+                                                        MBEDTLS_X509_KU_CRL_SIGN);
+    } else {
+        /* EKU serverAuth, non-critical like openssl's: mbedtls_x509write_crt_set_ext_key_usage()
+         * always marks it critical, and CyaSSL 3.3.0 may reject critical extensions it skips. */
+        static const unsigned char eku_server_auth[] = {
+            0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01
+        };
+        mbedtls_x509_san_list san = { 0 };
+        san.node.type = MBEDTLS_X509_SAN_DNS_NAME;
+        san.node.san.unstructured_name.tag = MBEDTLS_ASN1_IA5_STRING;
+        san.node.san.unstructured_name.p = (unsigned char *)san_host;
+        san.node.san.unstructured_name.len = strlen(san_host);
+        if ((ret = mbedtls_x509write_crt_set_key_usage(&crt, MBEDTLS_X509_KU_DIGITAL_SIGNATURE |
+                                                             MBEDTLS_X509_KU_KEY_ENCIPHERMENT)) != 0 ||
+            (ret = mbedtls_x509write_crt_set_extension(&crt, MBEDTLS_OID_EXTENDED_KEY_USAGE,
+                                                       MBEDTLS_OID_SIZE(MBEDTLS_OID_EXTENDED_KEY_USAGE), 0,
+                                                       eku_server_auth, sizeof(eku_server_auth))) != 0 ||
+            (ret = mbedtls_x509write_crt_set_subject_alternative_name(&crt, &san)) != 0) {
+            goto out;
+        }
+    }
+    if (ret == 0) {
+        ret = mbedtls_x509write_crt_pem(&crt, pem, cap, mbedtls_ctr_drbg_random, drbg);
+    }
+out:
+    mbedtls_x509write_crt_free(&crt);
+    return ret;
+}
+
+static int valid_hostname(const char *h)
+{
+    size_t n = strlen(h);
+    if (n == 0 || n > 253) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = h[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '.')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/**
+ * Writes local-ca.crt, server.crt and server.key (0400) into dir.
+ * @return 0 on success; exits via die() on any failure.
+ */
+static int genkeys_main(const char *dir, const char *host)
+{
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_pk_context ca_key, srv_key;
+    unsigned char *pem = calloc(1, PEM_BUF);
+    char ca_name[128], srv_name[300];
+    unsigned char tag[4];
+    int ret;
+
+    if (pem == NULL) {
+        die("genkeys", "out of memory");
+    }
+    if (!valid_hostname(host)) {
+        die("genkeys", "invalid host name");
+    }
+    mbedtls_entropy_init(&entropy);
+    mbedtls_ctr_drbg_init(&drbg);
+    mbedtls_pk_init(&ca_key);
+    mbedtls_pk_init(&srv_key);
+    const char *pers = "yi-tls-bridge-genkeys";
+    if ((ret = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+                                     (const unsigned char *)pers, strlen(pers))) != 0 ||
+        (ret = mbedtls_ctr_drbg_random(&drbg, tag, sizeof(tag))) != 0) {
+        die("genkeys", tls_err(ret));
+    }
+    /* A per-camera CA name avoids issuer-name clashes between cameras. */
+    snprintf(ca_name, sizeof(ca_name), "O=yi-hack,CN=yi-hack local CA %02x%02x%02x%02x",
+             tag[0], tag[1], tag[2], tag[3]);
+    snprintf(srv_name, sizeof(srv_name), "CN=%s", host);
+
+    if ((ret = gen_rsa(&ca_key, &drbg)) != 0 || (ret = gen_rsa(&srv_key, &drbg)) != 0) {
+        die("genkeys_rsa", tls_err(ret));
+    }
+    if ((ret = sign_crt(&ca_key, &ca_key, ca_name, ca_name, 1, NULL, &drbg, pem, PEM_BUF)) != 0 ||
+        write_file_atomic(dir, "local-ca.crt", pem, strlen((char *)pem), 0444) != 0) {
+        die("genkeys_ca", ret != 0 ? tls_err(ret) : strerror(errno));
+    }
+    if ((ret = sign_crt(&srv_key, &ca_key, srv_name, ca_name, 0, host, &drbg, pem, PEM_BUF)) != 0 ||
+        write_file_atomic(dir, "server.crt", pem, strlen((char *)pem), 0444) != 0) {
+        die("genkeys_server_crt", ret != 0 ? tls_err(ret) : strerror(errno));
+    }
+    mbedtls_pk_free(&ca_key); /* zeroizes the CA private key */
+    mbedtls_platform_zeroize(pem, PEM_BUF);
+    if ((ret = mbedtls_pk_write_key_pem(&srv_key, pem, PEM_BUF)) != 0 ||
+        write_file_atomic(dir, "server.key", pem, strlen((char *)pem), 0400) != 0) {
+        die("genkeys_server_key", ret != 0 ? tls_err(ret) : strerror(errno));
+    }
+    mbedtls_platform_zeroize(pem, PEM_BUF);
+    free(pem);
+    mbedtls_pk_free(&srv_key);
+    mbedtls_ctr_drbg_free(&drbg);
+    mbedtls_entropy_free(&entropy);
+    log_json("info", "genkeys", "%s/{local-ca.crt,server.crt,server.key} for %s", dir, host);
+    return 0;
+}
+
+/* ------------------------------------------------------- -F: HTTPS fetch */
+
+/*
+ * Minimal verified HTTPS GET for fw_upgrade.sh (BusyBox wget does not validate
+ * certificates). HTTP/1.0 so servers answer without chunked encoding.
+ * Follows up to FETCH_MAX_REDIRECTS https:// redirects; writes to a temp file
+ * and renames it into place only after a complete, size-checked download.
+ */
+
+#define FETCH_MAX_REDIRECTS 5
+#define FETCH_MAX_BYTES     (64L * 1024 * 1024)
+#define FETCH_HDR_MAX       16384
+#define FETCH_URL_MAX       2048
+#define FETCH_TIMEOUT_S     30
+
+struct url_parts {
+    char host[256];
+    int  port;
+    char path[FETCH_URL_MAX];
+};
+
+static int parse_https_url(const char *url, struct url_parts *u)
+{
+    const char *p;
+    if (strncmp(url, "https://", 8) != 0) {
+        return -1;
+    }
+    p = url + 8;
+    size_t hl = strcspn(p, ":/?#");
+    if (hl == 0 || hl >= sizeof(u->host)) {
+        return -1;
+    }
+    memcpy(u->host, p, hl);
+    u->host[hl] = '\0';
+    if (!valid_hostname(u->host)) {
+        return -1;
+    }
+    p += hl;
+    u->port = 443;
+    if (*p == ':') {
+        char *end = NULL;
+        long v = strtol(p + 1, &end, 10);
+        if (end == p + 1 || v < 1 || v > 65535) {
+            return -1;
+        }
+        u->port = (int)v;
+        p = end;
+    }
+    if (*p == '\0') {
+        p = "/";
+    }
+    if (*p != '/' || strlen(p) >= sizeof(u->path)) {
+        return -1;
+    }
+    for (const char *c = p; *c; c++) {
+        if ((unsigned char)*c <= 0x20 || (unsigned char)*c >= 0x7f) {
+            return -1; /* no spaces, CR/LF or non-ASCII in the request line */
+        }
+    }
+    strcpy(u->path, p);
+    return 0;
+}
+
+/*
+ * Same small resolver as the bridge, not getaddrinfo(): a static build would
+ * load NSS modules of another glibc version at runtime. 127.0.0.1 nameservers
+ * are fine here (the bridge's DNS forwarder answers for other hosts).
+ */
+static int resolve_fetch_host(const char *host, struct in_addr *out)
+{
+    if (strcmp(host, "localhost") == 0) {
+        out->s_addr = htonl(INADDR_LOOPBACK);
+        return 0;
+    }
+    return resolve_a("/etc/resolv.conf", host, out, 1);
+}
+
+static int ssl_read_some(mbedtls_ssl_context *ssl, unsigned char *buf, size_t len)
+{
+    for (;;) {
+        int n = mbedtls_ssl_read(ssl, buf, len);
+        if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            continue;
+        }
+        if (n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+            return 0;
+        }
+        return n;
+    }
+}
+
+/* Case-insensitive header lookup in a NUL-terminated header block. */
+static const char *find_header(const char *hdrs, const char *name, size_t *vlen)
+{
+    size_t nl = strlen(name);
+    const char *line = strstr(hdrs, "\r\n");
+    while (line != NULL && line[2] != '\0') {
+        line += 2;
+        if (strncasecmp(line, name, nl) == 0 && line[nl] == ':') {
+            const char *v = line + nl + 1;
+            while (*v == ' ' || *v == '\t') {
+                v++;
+            }
+            const char *e = strstr(v, "\r\n");
+            *vlen = e != NULL ? (size_t)(e - v) : strlen(v);
+            return v;
+        }
+        line = strstr(line, "\r\n");
+    }
+    return NULL;
+}
+
+/* One request. Returns 200 (body written to out_fd), 3xx with *location set, or <0. */
+static int fetch_once(const struct url_parts *u, mbedtls_x509_crt *ca, int out_fd,
+                      char *location, size_t loc_cap)
+{
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_ssl_config conf;
+    mbedtls_ssl_context ssl;
+    mbedtls_net_context net = { .fd = -1 };
+    struct in_addr addr;
+    char *hdr = calloc(1, FETCH_HDR_MAX + 1);
+    unsigned char buf[RELAY_BUF];
+    int ret, status = -1;
+
+    mbedtls_entropy_init(&entropy);
+    mbedtls_ctr_drbg_init(&drbg);
+    mbedtls_ssl_config_init(&conf);
+    mbedtls_ssl_init(&ssl);
+    if (hdr == NULL) {
+        goto out;
+    }
+    if (resolve_fetch_host(u->host, &addr) != 0) {
+        log_json("error", "fetch_dns", "%s", u->host);
+        goto out;
+    }
+    if ((net.fd = connect_timeout(addr, u->port, CONNECT_TIMEOUT_MS)) < 0) {
+        log_json("error", "fetch_connect", "%s:%d", u->host, u->port);
+        goto out;
+    }
+    const char *pers = "yi-tls-bridge-fetch";
+    if ((ret = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+                                     (const unsigned char *)pers, strlen(pers))) != 0 ||
+        (ret = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                           MBEDTLS_SSL_PRESET_DEFAULT)) != 0) {
+        log_json("error", "fetch_setup", "%s", tls_err(ret));
+        goto out;
+    }
+    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+    mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    mbedtls_ssl_conf_ca_chain(&conf, ca, NULL);
+    mbedtls_ssl_conf_min_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_2);
+    mbedtls_ssl_conf_read_timeout(&conf, FETCH_TIMEOUT_S * 1000);
+    if ((ret = mbedtls_ssl_setup(&ssl, &conf)) != 0 ||
+        (ret = mbedtls_ssl_set_hostname(&ssl, u->host)) != 0) {
+        log_json("error", "fetch_setup", "%s", tls_err(ret));
+        goto out;
+    }
+    mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, NULL, mbedtls_net_recv_timeout);
+    while ((ret = mbedtls_ssl_handshake(&ssl)) != 0) {
+        if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            uint32_t flags = mbedtls_ssl_get_verify_result(&ssl);
+            if (flags != 0) {
+                char vinfo[256];
+                mbedtls_x509_crt_verify_info(vinfo, sizeof(vinfo), "", flags);
+                vinfo[strcspn(vinfo, "\n")] = '\0';
+                log_json("error", "fetch_verify", "%s: %s", u->host, vinfo);
+            } else {
+                log_json("error", "fetch_handshake", "%s: %s", u->host, tls_err(ret));
+            }
+            goto out;
+        }
+    }
+
+    int req_len = snprintf(hdr, FETCH_HDR_MAX,
+                           "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: yi-hack\r\n"
+                           "Accept: */*\r\n\r\n", u->path, u->host);
+    if (req_len <= 0 || req_len >= FETCH_HDR_MAX ||
+        tls_write_all(&ssl, (unsigned char *)hdr, (size_t)req_len) != 0) {
+        log_json("error", "fetch_request", "%s", u->host);
+        goto out;
+    }
+
+    /* Read until end of headers; whatever follows is the start of the body. */
+    size_t got = 0;
+    char *body = NULL;
+    while (body == NULL) {
+        if (got >= FETCH_HDR_MAX) {
+            log_json("error", "fetch_headers", "too large");
+            goto out;
+        }
+        int n = ssl_read_some(&ssl, (unsigned char *)hdr + got, FETCH_HDR_MAX - got);
+        if (n <= 0) {
+            log_json("error", "fetch_headers", "%s", n == 0 ? "connection closed" : tls_err(n));
+            goto out;
+        }
+        got += (size_t)n;
+        hdr[got] = '\0';
+        body = strstr(hdr, "\r\n\r\n");
+    }
+    size_t hdr_len = (size_t)(body - hdr) + 4;
+    body[2] = '\0'; /* keep the last header's CRLF for find_header */
+
+    int code;
+    if (sscanf(hdr, "HTTP/1.%*d %d", &code) != 1) {
+        log_json("error", "fetch_status", "malformed status line");
+        goto out;
+    }
+    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+        size_t vlen = 0;
+        const char *loc = find_header(hdr, "Location", &vlen);
+        if (loc == NULL || vlen == 0 || vlen >= loc_cap) {
+            log_json("error", "fetch_redirect", "bad Location header");
+            goto out;
+        }
+        memcpy(location, loc, vlen);
+        location[vlen] = '\0';
+        status = code;
+        goto out;
+    }
+    if (code != 200) {
+        log_json("error", "fetch_status", "%s: HTTP %d", u->host, code);
+        goto out;
+    }
+
+    long expected = -1;
+    size_t vlen = 0;
+    const char *cl = find_header(hdr, "Content-Length", &vlen);
+    if (cl != NULL) {
+        char tmp[24] = { 0 };
+        char *end = NULL;
+        memcpy(tmp, cl, vlen < sizeof(tmp) - 1 ? vlen : sizeof(tmp) - 1);
+        expected = strtol(tmp, &end, 10);
+        if (end == tmp || expected < 0 || expected > FETCH_MAX_BYTES) {
+            log_json("error", "fetch_length", "invalid or too large Content-Length");
+            goto out;
+        }
+    }
+
+    long total = (long)(got - hdr_len);
+    if (total > 0 && write(out_fd, hdr + hdr_len, (size_t)total) != (ssize_t)total) {
+        log_json("error", "fetch_write", "%s", strerror(errno));
+        goto out;
+    }
+    for (;;) {
+        int n = ssl_read_some(&ssl, buf, sizeof(buf));
+        if (n == 0) {
+            break; /* close_notify: end of body */
+        }
+        if (n == MBEDTLS_ERR_NET_CONN_RESET && expected >= 0) {
+            break; /* abrupt close is only acceptable when the length can be checked below */
+        }
+        if (n < 0) {
+            log_json("error", "fetch_read", "%s", tls_err(n));
+            goto out;
+        }
+        total += n;
+        if (total > FETCH_MAX_BYTES || (expected >= 0 && total > expected)) {
+            log_json("error", "fetch_length", "body larger than expected");
+            goto out;
+        }
+        if (write(out_fd, buf, (size_t)n) != n) {
+            log_json("error", "fetch_write", "%s", strerror(errno));
+            goto out;
+        }
+    }
+    if (expected >= 0 && total != expected) {
+        log_json("error", "fetch_length", "truncated: %ld of %ld bytes", total, expected);
+        goto out;
+    }
+    log_json("info", "fetched", "%s %ld bytes", u->host, total);
+    status = 200;
+out:
+    if (net.fd >= 0) {
+        mbedtls_ssl_close_notify(&ssl);
+    }
+    mbedtls_net_free(&net);
+    mbedtls_ssl_free(&ssl);
+    mbedtls_ssl_config_free(&conf);
+    mbedtls_ctr_drbg_free(&drbg);
+    mbedtls_entropy_free(&entropy);
+    free(hdr);
+    return status;
+}
+
+/**
+ * Downloads url to out_path ("-" = stdout), verifying every hop against ca_file.
+ * @return process exit code: 0 on success, 1 on any failure (partial files are removed).
+ */
+static int fetch_main(const char *url, const char *ca_file, const char *out_path)
+{
+    mbedtls_x509_crt ca;
+    struct url_parts u;
+    char cur[FETCH_URL_MAX], next[FETCH_URL_MAX], tmp_path[512];
+    int to_stdout = strcmp(out_path, "-") == 0;
+    int out_fd = STDOUT_FILENO, rc = 1;
+
+    mbedtls_x509_crt_init(&ca);
+    int ret = mbedtls_x509_crt_parse_file(&ca, ca_file);
+    if (ret < 0 || ca.version == 0) {
+        die("load_ca", ret < 0 ? tls_err(ret) : "no usable CA certificates");
+    }
+    if (strlen(url) >= sizeof(cur)) {
+        die("fetch_url", "too long");
+    }
+    strcpy(cur, url);
+    if (!to_stdout) {
+        if (snprintf(tmp_path, sizeof(tmp_path), "%s.part", out_path) >= (int)sizeof(tmp_path)) {
+            die("fetch_output", "path too long");
+        }
+    }
+    signal(SIGPIPE, SIG_IGN);
+
+    for (int hop = 0; hop <= FETCH_MAX_REDIRECTS; hop++) {
+        if (parse_https_url(cur, &u) != 0) {
+            log_json("error", "fetch_url", "only absolute https:// URLs are allowed");
+            break;
+        }
+        if (!to_stdout) {
+            out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (out_fd < 0) {
+                log_json("error", "fetch_output", "%s", strerror(errno));
+                break;
+            }
+        }
+        int st = fetch_once(&u, &ca, out_fd, next, sizeof(next));
+        if (!to_stdout) {
+            if (st == 200 && (fsync(out_fd) != 0 || close(out_fd) != 0)) {
+                st = -1;
+            } else if (st != 200) {
+                close(out_fd);
+            }
+        }
+        if (st == 200) {
+            if (!to_stdout && rename(tmp_path, out_path) != 0) {
+                log_json("error", "fetch_output", "%s", strerror(errno));
+                break;
+            }
+            rc = 0;
+            break;
+        }
+        if (st < 0) {
+            break;
+        }
+        /* Relative redirect: same host and port. */
+        if (next[0] == '/') {
+            char abs[FETCH_URL_MAX];
+            if (snprintf(abs, sizeof(abs), "https://%s:%d%s", u.host, u.port, next) >= (int)sizeof(abs)) {
+                break;
+            }
+            strcpy(cur, abs);
+        } else {
+            strcpy(cur, next);
+        }
+        if (hop == FETCH_MAX_REDIRECTS) {
+            log_json("error", "fetch_redirect", "too many redirects");
+        }
+    }
+    if (rc != 0 && !to_stdout) {
+        unlink(tmp_path);
+    }
+    mbedtls_x509_crt_free(&ca);
+    return rc;
+}
+
+/* -------------------------------------------------------------- main */
+
 static void usage(const char *argv0)
 {
     fprintf(stderr,
             "usage: %s -c cert.pem -k key.pem -a ca-bundle.pem -u upstream-host\n"
-            "          [-l 127.0.0.1] [-p 443] [-P 443] [-r /etc/resolv.conf] [-n 8] [-d]\n"
+            "          [-l 127.0.0.1] [-p 443] [-P 443] [-r /etc/resolv.conf] [-n 8] [-d] [-b blocklist]\n"
+            "       %s -G dir -u upstream-host        generate local-ca.crt, server.crt, server.key\n"
+            "       %s -F https://url -a ca-bundle.pem -o file|-   verified HTTPS download\n"
             "  -d  also serve DNS on 127.0.0.1:53 (upstream host -> 127.0.0.1, rest forwarded via -r)\n"
             "  -b  with -d: answer NXDOMAIN for names in this file ('.example.com' = domain + subdomains)\n",
-            argv0);
+            argv0, argv0, argv0);
     exit(2);
 }
 
@@ -730,8 +1303,9 @@ int main(int argc, char **argv)
         .listen_addr = "127.0.0.1", .listen_port = 443, .upstream_port = 443,
         .resolv_file = "/etc/resolv.conf", .max_children = 8,
     };
+    const char *gen_dir = NULL, *fetch_url = NULL, *fetch_out = NULL;
     int opt;
-    while ((opt = getopt(argc, argv, "c:k:a:u:l:p:P:r:n:db:")) != -1) {
+    while ((opt = getopt(argc, argv, "c:k:a:u:l:p:P:r:n:db:G:F:o:")) != -1) {
         switch (opt) {
         case 'c': cfg.cert_file = optarg; break;
         case 'k': cfg.key_file = optarg; break;
@@ -744,8 +1318,23 @@ int main(int argc, char **argv)
         case 'n': cfg.max_children = atoi(optarg); break;
         case 'd': cfg.dns_enabled = 1; break;
         case 'b': cfg.blocklist_file = optarg; break;
+        case 'G': gen_dir = optarg; break;
+        case 'F': fetch_url = optarg; break;
+        case 'o': fetch_out = optarg; break;
         default: usage(argv[0]);
         }
+    }
+    if (gen_dir != NULL) {
+        if (cfg.upstream_host == NULL || fetch_url != NULL) {
+            usage(argv[0]);
+        }
+        return genkeys_main(gen_dir, cfg.upstream_host);
+    }
+    if (fetch_url != NULL) {
+        if (cfg.ca_file == NULL || fetch_out == NULL) {
+            usage(argv[0]);
+        }
+        return fetch_main(fetch_url, cfg.ca_file, fetch_out);
     }
     if (cfg.cert_file == NULL || cfg.key_file == NULL || cfg.ca_file == NULL ||
         cfg.upstream_host == NULL || cfg.max_children < 1 || cfg.max_children > 64) {
